@@ -1,0 +1,84 @@
+services:
+  neo4j:
+    image: neo4j:5.26-community
+    container_name: mcr-neo4j
+    ports:
+      - "7474:7474"   # navegador: http://localhost:7474
+      - "7687:7687"   # bolt (conexão do Python)
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-mcr-senha-123}
+      NEO4J_server_memory_heap_max__size: 2G
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u ${NEO4J_USER:-neo4j} -p ${NEO4J_PASSWORD:-mcr-senha-123} 'RETURN 1'"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    container_name: mcr-mlflow
+    ports:
+      - "5000:5000"   # UI: http://localhost:5000
+    # --allowed-hosts: o MLflow só aceita "localhost" e IPs privados por padrão;
+    # dentro do compose a API o chama pelo nome "mlflow".
+    command: >
+      mlflow server --host 0.0.0.0 --port 5000
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --artifacts-destination /mlflow/artifacts
+      --allowed-hosts mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1,127.0.0.1:5000
+    volumes:
+      - mlflow_data:/mlflow
+
+  api:
+    build: .
+    image: graphrag-mcr:latest
+    container_name: mcr-api
+    profiles: ["app"]   # só sobe com "--profile app" (make up); "make infra" sobe só neo4j e mlflow
+    env_file: .env
+    environment:
+      # Dentro do compose os serviços se encontram pelo nome, não por localhost
+      NEO4J_URI: bolt://neo4j:7687
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # necessário no Linux
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data:ro   # o PDF, para a ingestão via container
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/saude')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  frontend:
+    build: .
+    image: graphrag-mcr:latest   # mesma imagem da API (o build reaproveita o cache), outro comando
+    container_name: mcr-frontend
+    profiles: ["app"]
+    env_file: .env
+    environment:
+      API_URL: http://api:8000
+      MLFLOW_UI_URL: http://localhost:5000   # link aberto pelo navegador, fora do Docker
+    command: >
+      streamlit run src/graphrag_api/frontend/app.py
+      --server.address 0.0.0.0 --server.port 8501 --server.headless true
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  neo4j_data:
+  mlflow_data:
